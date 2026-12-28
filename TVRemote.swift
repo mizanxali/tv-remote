@@ -18,7 +18,7 @@ let serverPort: UInt16 = 5038
 let adbEnvironment = ProcessInfo.processInfo.environment.merging(
     ["ANDROID_ADB_SERVER_PORT": String(serverPort)]) { _, new in new }
 
-func runADB(_ args: String...) -> Bool {
+func runADB(_ args: String..., timeout: Double = 3) -> Bool {
     let process = Process()
     process.executableURL = URL(fileURLWithPath: adb)
     process.arguments = args
@@ -26,13 +26,87 @@ func runADB(_ args: String...) -> Bool {
     process.standardOutput = FileHandle.nullDevice
     process.standardError = FileHandle.nullDevice
     guard (try? process.run()) != nil else { return false }
-    DispatchQueue.global().asyncAfter(deadline: .now() + 3) { if process.isRunning { process.terminate() } }
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout) { if process.isRunning { process.terminate() } }
     process.waitUntilExit()
     return process.terminationStatus == 0
 }
 
+// One key typed on the Mac, as the TV should receive it.
+enum Stroke {
+    case key(Int, shift: Bool = false) // a scancode on `keypad`
+    case input(String) // for keys the keypad's layout lacks; `input` takes 1.5s, so only those
+
+    static let characters: [Character: Stroke] = {
+        var map: [Character: Stroke] = [" ": .key(57)]
+        // Each row's scancodes are consecutive. Backquote is 399 on this TV rather than the usual 41.
+        for (first, plain, shifted) in [(2, "1234567890-=", "!@#$%^&*()_+"), (16, "qwertyuiop[]", "QWERTYUIOP{}"),
+                                        (30, "asdfghjkl;'", "ASDFGHJKL:\""), (44, "zxcvbnm,./", "ZXCVBNM<>?"),
+                                        (43, "\\", "|"), (399, "`", "~")] {
+            for (offset, character) in plain.enumerated() { map[character] = .key(first + offset) }
+            for (offset, character) in shifted.enumerated() { map[character] = .key(first + offset, shift: true) }
+        }
+        // The firmware's layout has Q commented out.
+        map["q"] = .input("text q")
+        map["Q"] = .input("text Q")
+        return map
+    }()
+
+    static func from(_ event: NSEvent) -> [Stroke] {
+        switch event.keyCode {
+        case 36, 76: return [.input("keyevent 66")] // Enter submits; the keypad's own Enter is OK, which presses on-screen keys
+        case 51: return [.key(14)] // backspace
+        case 123: return [.key(Key.left.rawValue)]
+        case 124: return [.key(Key.right.rawValue)]
+        case 125: return [.key(Key.down.rawValue)]
+        case 126: return [.key(Key.up.rawValue)]
+        default: return (event.characters ?? "").compactMap { characters[$0] } // the TV can't take accents or emoji
+        }
+    }
+
+    // One write of raw input_events per run of keys, because each `sendevent` takes 50ms and a letter needs four.
+    static func command(for strokes: [Stroke]) -> String {
+        var commands: [String] = []
+        var events = "", keys = 0
+        func add(_ type: Int, _ code: Int, _ value: Int) {
+            // 8 bytes of time, which the kernel fills in, then type, code and value, little-endian
+            let bytes = [0, 0, 0, 0, 0, 0, 0, 0, type, 0, code & 0xff, code >> 8, value, 0, 0, 0]
+            events += bytes.map { String(format: "\\x%02x", $0) }.joined()
+        }
+        func flush() {
+            if keys > 0 { commands.append("printf '\(events)' > \(keypad)") }
+            events = ""
+            keys = 0
+        }
+        for stroke in strokes {
+            switch stroke {
+            case .key(let code, let shift):
+                let codes = shift ? [42, code] : [code]
+                for code in codes { add(1, code, 1); add(0, 0, 0) }
+                for code in codes.reversed() { add(1, code, 0); add(0, 0, 0) }
+                keys += 1
+                if keys == 8 { flush() } // the kernel buffers 64 events and drops the rest; a shifted key is 8
+            case .input(let arguments):
+                flush()
+                commands.append("input \(arguments)")
+            }
+        }
+        flush()
+        return commands.joined(separator: " && ")
+    }
+}
+
 final class TV: ObservableObject {
     @Published var unreachable = false
+    // While on, keys typed with the remote open go to the TV instead of the Mac.
+    @Published var typing = false {
+        didSet {
+            if let monitor { NSEvent.removeMonitor(monitor) }
+            monitor = typing ? NSEvent.addLocalMonitorForEvents(matching: .keyDown) { [weak self] in self?.type($0) ?? $0 } : nil
+        }
+    }
+    private var monitor: Any?
+    private var typed: [Stroke] = [] // guarded by `typedLock`; typed but not yet sent
+    private let typedLock = NSLock()
     private let queue = DispatchQueue(label: "tv") // one at a time, so presses land in order
     private var server: Process?
     private var waiting: Set<Key> = [] // main thread only; presses queued but not yet sent
@@ -53,13 +127,41 @@ final class TV: ObservableObject {
             self.ensureServer()
             let code = key.rawValue
             let command = "e=\(keypad); sendevent $e 1 \(code) 1; sendevent $e 0 0 0; sendevent $e 1 \(code) 0; sendevent $e 0 0 0"
-            var sent = runADB("-s", tvAddress, "shell", command)
-            if !sent {
-                _ = runADB("connect", tvAddress)
-                sent = runADB("-s", tvAddress, "shell", command)
-            }
-            DispatchQueue.main.async { self.unreachable = !sent }
+            self.send(command)
         }
+    }
+
+    // Returns nil for a key it sent to the TV, so the Mac doesn't also act on it.
+    private func type(_ event: NSEvent) -> NSEvent? {
+        if !event.modifierFlags.isDisjoint(with: [.command, .control]) { return event }
+        if event.keyCode == 53 { typing = false; return nil } // Esc
+        let strokes = Stroke.from(event)
+        let idle = typedLock.withLock {
+            let idle = typed.isEmpty
+            if idle || !event.isARepeat { typed += strokes } // as in press(_:), a held key mustn't build a backlog
+            return idle
+        }
+        guard idle, !strokes.isEmpty else { return nil }
+        // Whatever is typed while an earlier send is running goes out together in the next one.
+        queue.async {
+            self.ensureServer()
+            let strokes = self.typedLock.withLock {
+                defer { self.typed = [] }
+                return self.typed
+            }
+            self.send(Stroke.command(for: strokes), timeout: 3 + 2 * Double(strokes.count))
+        }
+        return nil
+    }
+
+    // Must run on `queue`.
+    private func send(_ command: String, timeout: Double = 3) {
+        var sent = runADB("-s", tvAddress, "shell", command, timeout: timeout)
+        if !sent {
+            _ = runADB("connect", tvAddress)
+            sent = runADB("-s", tvAddress, "shell", command, timeout: timeout)
+        }
+        DispatchQueue.main.async { self.unreachable = !sent }
     }
 
     func stopServer() {
@@ -131,6 +233,10 @@ struct Remote: View {
                     Label("Can't reach TV", systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
+                } else if tv.typing {
+                    Text("Typing on TV\nEsc to stop")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
                 }
                 Spacer()
                 KeyButton(key: .power, label: "Off", symbol: "power", tint: .red)
@@ -164,7 +270,14 @@ struct Remote: View {
                 }
                 GridRow {
                     KeyButton(key: .volumeDown, label: "Volume down", symbol: "speaker.minus", repeats: true)
-                    Color.clear.gridCellUnsizedAxes([.horizontal, .vertical])
+                    Toggle(isOn: $tv.typing) {
+                        Image(systemName: "keyboard")
+                            .frame(width: 44, height: 32)
+                            .contentShape(Rectangle())
+                    }
+                    .toggleStyle(.button)
+                    .help("Type on TV")
+                    .accessibilityLabel("Type on TV")
                     KeyButton(key: .volumeUp, label: "Volume up", symbol: "speaker.plus", repeats: true)
                 }
             }
